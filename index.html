@@ -333,12 +333,11 @@
               <th>品項</th>
               <th>需求數量（依批次）</th>
               <th>還欠數量</th>
-              <th>已進貨</th>
-              <th>已完成</th>
-              <th>未測半成品剩餘</th>
+              <th>智研進貨</th>
+              <th>未測半成品</th>
+              <th>智研測試完成</th>
               <th>NG 數量</th>
-              <th>供應商已交貨</th>
-              <th>作業已完成</th>
+              <th>ERP庫存</th>
               <th>NG 率</th>
               <th>日均完成量</th>
             </tr>
@@ -564,10 +563,41 @@ const ITEMS = [
   {key:'CCD',  cat:'軸卡', color:'#c17d3a'},
   {key:'KYIO', cat:'軸卡', color:'#b8712f'},
   {key:'KQDR', cat:'軸卡', color:'#a8632c'},
-  {key:'鑽針',  cat:'鑽針', color:'#4a9d84'},
+  {key:'高僑 0.15*8.0',   cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'高僑 0.3*8.0',    cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'高僑 0.125*10.0', cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'鎧鉅 0.1*6.0',    cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'高僑 0.15*10.0',  cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'高僑 0.3*10.0',   cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'鎧鉅 0.15*8.0',   cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'鎧鉅 0.125*8.0',  cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'凱鉅 0.2*8',      cat:'鑽針', group:'鑽針', color:'#4a9d84'},
+  {key:'鎧鉅 0.125*10.0', cat:'鑽針', group:'鑽針', color:'#4a9d84'},
 ];
 
-let DATA = {demand:[], incoming:[], completed:[], ng:[]};
+/* 依 group 取得儀表板的顯示分組：同一 group 的品項會合併為一列並提供下拉選擇 */
+function getDashboardGroups(){
+  const groups = [];
+  const seen = new Set();
+  ITEMS.forEach(it=>{
+    const gid = it.group || it.key;
+    if(seen.has(gid)) return;
+    seen.add(gid);
+    const members = ITEMS.filter(x => (x.group||x.key)===gid);
+    groups.push({ gid, label: it.group || it.key, cat: it.cat, color: it.color, members, selectable: members.length>1 });
+  });
+  return groups;
+}
+let dashboardDrillSelection = {}; // { groupId: '' (全部) | 具體品項key }
+
+let DATA = {demand:[], incoming:[], completed:[], ng:[], erp:[]};
+function ensureDataShape(){
+  if(!DATA.demand) DATA.demand=[];
+  if(!DATA.incoming) DATA.incoming=[];
+  if(!DATA.completed) DATA.completed=[];
+  if(!DATA.ng) DATA.ng=[];
+  if(!DATA.erp) DATA.erp=[]; // 舊資料/舊後端沒有 erp 欄位時的相容處理
+}
 
 async function loadData() {
   if (!GAS_URL) {
@@ -575,6 +605,7 @@ async function loadData() {
       const raw = localStorage.getItem(STORE_KEY);
       if(raw) DATA = JSON.parse(raw);
     }catch(e){}
+    ensureDataShape();
     renderAll();
     return;
   }
@@ -584,6 +615,7 @@ async function loadData() {
     const json = await res.json();
     if(json.success && json.data) {
       DATA = json.data;
+      ensureDataShape();
       renderAll();
       showToast('資料同步完成');
     } else {
@@ -628,12 +660,21 @@ function uid(){ return Date.now().toString(36)+Math.random().toString(36).slice(
 const TYPE_LABEL = {demand:'需求', incoming:'進貨', completed:'完成', ng:'NG'};
 
 /* ---------- 初始化下拉選單 ---------- */
+function buildItemOptionsHtml(){
+  const cats = [];
+  ITEMS.forEach(it=>{ if(!cats.includes(it.cat)) cats.push(it.cat); });
+  return cats.map(cat=>{
+    const opts = ITEMS.filter(it=>it.cat===cat).map(it=>`<option value="${escapeHtml(it.key)}">${escapeHtml(it.key)}</option>`).join('');
+    return `<optgroup label="${escapeHtml(cat)}">${opts}</optgroup>`;
+  }).join('');
+}
 function populateItemSelects(){
+  const optionsHtml = buildItemOptionsHtml();
   document.querySelectorAll('select[name="item"]').forEach(sel=>{
-    sel.innerHTML = ITEMS.map(it=>`<option value="${it.key}">${it.key}（${it.cat}）</option>`).join('');
+    sel.innerHTML = optionsHtml;
   });
   const filterItem = document.getElementById('filterItem');
-  filterItem.innerHTML = '<option value="">全部品項</option>' + ITEMS.map(it=>`<option value="${it.key}">${it.key}</option>`).join('');
+  filterItem.innerHTML = '<option value="">全部品項</option>' + optionsHtml;
 }
 
 /* ---------- Tabs ---------- */
@@ -658,36 +699,91 @@ function showToast(msg){
 }
 
 /* ---------- 統計計算 ---------- */
-function sumQty(list, item){
-  return list.filter(r=>r.item===item).reduce((s,r)=>s+Number(r.qty),0);
+function sumQty(list, itemKeys){
+  return list.filter(r=>itemKeys.includes(r.item)).reduce((s,r)=>s+Number(r.qty),0);
 }
-function computeNgNet(itemKey){
-  const net = DATA.ng.filter(r=>r.item===itemKey).reduce((s,r)=>{
+function computeNgNet(itemKeys){
+  const net = DATA.ng.filter(r=>itemKeys.includes(r.item)).reduce((s,r)=>{
     const q = Number(r.qty);
     return s + (r.ngAction==='return' ? -q : q);
   },0);
   return Math.max(net, 0);
 }
-function computeStats(itemKey){
-  const demandQty = sumQty(DATA.demand, itemKey);
-  const incomingQty = sumQty(DATA.incoming, itemKey);
-  const completedQty = sumQty(DATA.completed, itemKey);
-  const ngQty = computeNgNet(itemKey);
+
+/* ---------- ERP庫存 / 結案歸零 相關計算 ---------- */
+// 取得某品項「目前生效」的起始庫存基準值：取最新一筆 type='base' 紀錄（用 createdAt 排序）
+function getErpBase(itemKey){
+  const bases = DATA.erp.filter(r=>r.item===itemKey && r.type==='base');
+  if(bases.length===0) return 0;
+  bases.sort((a,b)=> (a.createdAt||'').localeCompare(b.createdAt||''));
+  return Number(bases[bases.length-1].qty) || 0;
+}
+// 累計所有「智研測試完成 → ERP庫存」的轉入量
+function getErpTransferSum(itemKeys){
+  return DATA.erp.filter(r=>r.type==='transfer' && itemKeys.includes(r.item))
+    .reduce((s,r)=>s+Number(r.qty||0),0);
+}
+// ERP庫存顯示值 = 各品項起始基準值加總 + 所有轉入量加總
+function getErpStock(itemKeys){
+  let baseSum = 0;
+  itemKeys.forEach(k=> baseSum += getErpBase(k));
+  return baseSum + getErpTransferSum(itemKeys);
+}
+// 累計所有系統自動結案的歸零量（只調整顯示值，不動原始明細紀錄）
+function getCloseOffsets(itemKeys){
+  let incomingOffset = 0, ngOffset = 0;
+  DATA.erp.filter(r=>r.type==='close' && itemKeys.includes(r.item)).forEach(r=>{
+    incomingOffset += Number(r.incomingOffset||0);
+    ngOffset += Number(r.ngOffset||0);
+  });
+  return {incomingOffset, ngOffset};
+}
+
+// itemKeyOrKeys 可傳單一品項 key（字串）或多個品項 key 組成的陣列（用於鑽針群組彙總）
+function computeStats(itemKeyOrKeys){
+  const itemKeys = Array.isArray(itemKeyOrKeys) ? itemKeyOrKeys : [itemKeyOrKeys];
+
+  const demandQty = sumQty(DATA.demand, itemKeys);
+  const incomingRaw = sumQty(DATA.incoming, itemKeys);
+  const completedRaw = sumQty(DATA.completed, itemKeys);
+  const ngRawNet = computeNgNet(itemKeys);
+
+  const closeOffsets = getCloseOffsets(itemKeys);
+  const incomingQty = Math.max(incomingRaw - closeOffsets.incomingOffset, 0); // 智研進貨（結案後歸零，下一輪重新起算）
+  const ngQty = Math.max(ngRawNet - closeOffsets.ngOffset, 0); // NG數量（結案後歸零）
+
+  const erpTransferSum = getErpTransferSum(itemKeys);
+  const completedQty = Math.max(completedRaw - erpTransferSum, 0); // 智研測試完成：扣掉已轉入ERP庫存的部分
+  const erpStock = getErpStock(itemKeys); // ERP庫存：起始基準值 + 所有轉入量
+
   const shortageQty = Math.max(demandQty - incomingQty, 0);
-  const pendingQty = Math.max(incomingQty - completedQty - ngQty, 0); // 未測半成品剩餘
-  const deliveredRate = demandQty>0 ? Math.min(incomingQty/demandQty,1)*100 : 0;
-  const completedRate = demandQty>0 ? Math.min(completedQty/demandQty,1)*100 : 0;
+  const pendingQty = Math.max(incomingQty - completedRaw - ngQty, 0); // 未測半成品：用「全部測試過」的量，不受ERP轉入影響
   const ngRate = demandQty>0 ? Math.min(ngQty/demandQty,1)*100 : 0;
 
-  // 日均完成量：依完成登記中填寫的工時換算（1天=8小時）
-  const completedRecords = DATA.completed.filter(r=>r.item===itemKey);
+  // 日均完成量：依完成登記中填寫的工時換算（1天=8小時），不受ERP轉入/結案影響
+  const completedRecords = DATA.completed.filter(r=>itemKeys.includes(r.item));
   const totalHours = completedRecords.reduce((s,r)=> s + (Number(r.hours)||0), 0);
   const hoursQty = completedRecords.reduce((s,r)=> r.hours!==undefined && r.hours!==null && r.hours!=='' ? s+Number(r.qty) : s, 0);
   const totalDays = totalHours / 8;
   const avgPerDay = totalDays>0 ? hoursQty/totalDays : 0;
 
-  return {demandQty, incomingQty, completedQty, ngQty, shortageQty, pendingQty, deliveredRate, completedRate, ngRate, avgPerDay, totalHours};
+  return {demandQty, incomingQty, completedQty, ngQty, shortageQty, pendingQty, erpStock, ngRate, avgPerDay, totalHours};
 }
+
+// 轉入動作後檢查：若該品項「智研測試完成」已全部轉完(=0)且「未測半成品」也是0，
+// 且目前還有未歸零的進貨/NG，就自動寫入一筆 close 紀錄把顯示值歸零（原始明細記錄不受影響）
+function maybeAutoCloseCycle(itemKey){
+  const s = computeStats(itemKey);
+  if(s.completedQty===0 && s.pendingQty===0 && (s.incomingQty>0 || s.ngQty>0)){
+    DATA.erp.push({
+      id: uid(), item: itemKey, type:'close', qty:'',
+      incomingOffset: s.incomingQty, ngOffset: s.ngQty,
+      date: new Date().toISOString().split('T')[0],
+      note: '系統自動結案歸零', createdAt: new Date().toISOString()
+    });
+  }
+}
+
 
 /* ---------- Dashboard ---------- */
 function formatShortDate(d){
@@ -704,8 +800,9 @@ function daysUntil(dateStr){
   return Math.round((target-today)/86400000);
 }
 
-function renderDemandBatchCell(itemKey){
-  const batches = DATA.demand.filter(r=>r.item===itemKey).sort((a,b)=>a.date.localeCompare(b.date));
+function renderDemandBatchCell(itemKeyOrKeys){
+  const itemKeys = Array.isArray(itemKeyOrKeys) ? itemKeyOrKeys : [itemKeyOrKeys];
+  const batches = DATA.demand.filter(r=>itemKeys.includes(r.item)).sort((a,b)=>a.date.localeCompare(b.date));
   if(batches.length===0){
     return `<div class="demand-empty">尚無需求</div>`;
   }
@@ -723,34 +820,111 @@ function renderDemandBatchCell(itemKey){
     <div class="demand-total"><span>合計</span><b>${total}</b></div>`;
 }
 
+function updateDashboardGroupSelection(gid, value){
+  dashboardDrillSelection[gid] = value;
+  renderDashboard();
+}
+
+function getGroupByGid(gid){
+  return getDashboardGroups().find(g=>g.gid===gid);
+}
+// 取得目前該群組實際要操作ERP功能的目標品項 key：非群組(軸卡)固定是自己，鑽針群組要看下拉選了哪個具體規格
+function currentGroupTargetKey(g){
+  if(!g.selectable) return g.members[0].key;
+  return dashboardDrillSelection[g.gid] || '';
+}
+
+async function handleErpBaseSet(gid){
+  const g = getGroupByGid(gid);
+  const targetKey = currentGroupTargetKey(g);
+  if(!targetKey){ alert('請先在上方下拉選單選擇一個具體規格，才能設定起始庫存'); return; }
+  const inputEl = document.getElementById('erp-base-input-'+gid);
+  const val = Number(inputEl.value);
+  if(inputEl.value===''||isNaN(val)||val<0){ alert('請輸入有效的起始庫存數量'); return; }
+  DATA.erp.push({
+    id: uid(), item: targetKey, type:'base', qty: val,
+    incomingOffset:'', ngOffset:'',
+    date: new Date().toISOString().split('T')[0],
+    note:'手動設定起始庫存', createdAt: new Date().toISOString()
+  });
+  inputEl.value='';
+  await saveData();
+  renderAll();
+  showToast('已設定「'+targetKey+'」起始庫存為 '+val);
+}
+
+async function handleErpTransfer(gid){
+  const g = getGroupByGid(gid);
+  const targetKey = currentGroupTargetKey(g);
+  if(!targetKey){ alert('請先在上方下拉選單選擇一個具體規格，才能轉入ERP庫存'); return; }
+  const inputEl = document.getElementById('erp-transfer-input-'+gid);
+  const val = Number(inputEl.value);
+  if(inputEl.value===''||isNaN(val)||val<=0){ alert('請輸入有效的轉入數量'); return; }
+  const s = computeStats(targetKey);
+  if(val > s.completedQty){ alert('轉入數量不能超過目前「智研測試完成」剩餘量（'+s.completedQty+'）'); return; }
+  DATA.erp.push({
+    id: uid(), item: targetKey, type:'transfer', qty: val,
+    incomingOffset:'', ngOffset:'',
+    date: new Date().toISOString().split('T')[0],
+    note:'', createdAt: new Date().toISOString()
+  });
+  inputEl.value='';
+  maybeAutoCloseCycle(targetKey);
+  await saveData();
+  renderAll();
+  showToast('已將 '+val+' 個「'+targetKey+'」轉入 ERP庫存');
+}
+
+function buildErpControlsHtml(g){
+  const targetKey = currentGroupTargetKey(g);
+  const gid = g.gid;
+  if(g.selectable && !targetKey){
+    return `<div class="hint-text" style="margin-top:6px;">請先選擇單一規格才能操作</div>`;
+  }
+  return `
+    <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+      <div style="display:flex;gap:4px;">
+        <input type="number" id="erp-transfer-input-${gid}" placeholder="轉入量" min="0" style="width:64px;font-size:11px;padding:3px 5px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);">
+        <button class="btn btn-sm btn-ghost" onclick="handleErpTransfer('${gid}')">轉入</button>
+      </div>
+      <div style="display:flex;gap:4px;">
+        <input type="number" id="erp-base-input-${gid}" placeholder="設起始" min="0" style="width:64px;font-size:11px;padding:3px 5px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);">
+        <button class="btn btn-sm btn-ghost" onclick="handleErpBaseSet('${gid}')">設定</button>
+      </div>
+    </div>`;
+}
+
 function renderDashboard(){
   const grid = document.getElementById('summaryGrid');
-  grid.innerHTML = ITEMS.map(it=>{
-    const s = computeStats(it.key);
+  const groups = getDashboardGroups();
+  grid.innerHTML = groups.map(g=>{
+    const selected = dashboardDrillSelection[g.gid] || ''; // '' = 全部
+    const activeKeys = (g.selectable && selected) ? [selected] : g.members.map(m=>m.key);
+    const s = computeStats(activeKeys);
     const numCls = v => v===0 ? 'sum-num zero' : 'sum-num';
+
+    const selectorHtml = g.selectable ? `
+        <select class="dashboard-drill-select" onchange="updateDashboardGroupSelection('${g.gid}', this.value)" style="margin-top:6px;width:100%;font-size:11px;padding:4px 6px;border-radius:6px;border:1px solid var(--border);background:var(--bg-elevated);color:var(--text);">
+          <option value=""${selected===''?' selected':''}>全部（合計）</option>
+          ${g.members.map(m=>`<option value="${escapeHtml(m.key)}"${selected===m.key?' selected':''}>${escapeHtml(m.key)}</option>`).join('')}
+        </select>` : '';
+
     return `
-    <tr style="--item-color:${it.color}">
+    <tr style="--item-color:${g.color}">
       <td>
-        <div class="sum-item-name">${it.key}</div>
-        <div class="sum-item-cat">${it.cat}</div>
+        <div class="sum-item-name">${escapeHtml(g.label)}</div>
+        <div class="sum-item-cat">${g.cat}${g.selectable ? '（10種）' : ''}</div>
+        ${selectorHtml}
       </td>
-      <td style="text-align:left;">${renderDemandBatchCell(it.key)}</td>
+      <td style="text-align:left;">${renderDemandBatchCell(activeKeys)}</td>
       <td><div class="sum-num ${s.shortageQty>0?'danger':'zero'}">${s.shortageQty}</div></td>
       <td><div class="${numCls(s.incomingQty)}">${s.incomingQty}</div></td>
-      <td><div class="sum-num ${s.completedQty>0?'jade':'zero'}">${s.completedQty}</div></td>
       <td><div class="sum-num ${s.pendingQty>0?'amber':'zero'}">${s.pendingQty}</div></td>
+      <td><div class="sum-num ${s.completedQty>0?'jade':'zero'}">${s.completedQty}</div></td>
       <td><div class="sum-num ${s.ngQty>0?'danger':'zero'}">${s.ngQty}</div></td>
       <td>
-        <div class="sum-progress">
-          <div class="progress-track"><div class="progress-fill delivered" style="width:${s.deliveredRate}%"></div></div>
-          <div class="sum-progress-pct">${s.deliveredRate.toFixed(0)}%</div>
-        </div>
-      </td>
-      <td>
-        <div class="sum-progress">
-          <div class="progress-track"><div class="progress-fill completed" style="width:${s.completedRate}%"></div></div>
-          <div class="sum-progress-pct">${s.completedRate.toFixed(0)}%</div>
-        </div>
+        <div class="sum-num ${s.erpStock>0?'jade':'zero'}">${s.erpStock}</div>
+        ${buildErpControlsHtml(g)}
       </td>
       <td>
         <div class="sum-progress">
@@ -1021,12 +1195,12 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
   const wb = XLSX.utils.book_new();
 
   // 1. Dashboard summary
-  const sumData = [['品項','需求數量','還欠數量','已進貨','已完成','未測剩餘','NG數量','交貨率','完成率','NG率','日均完成量(天)']];
+  const sumData = [['品項','需求數量','還欠數量','智研進貨','未測半成品','智研測試完成','NG數量','ERP庫存','NG率','日均完成量(天)']];
   ITEMS.forEach(it=>{
     const s = computeStats(it.key);
     sumData.push([
-      it.key, s.demandQty, s.shortageQty, s.incomingQty, s.completedQty, s.pendingQty, s.ngQty,
-      s.deliveredRate.toFixed(1)+'%', s.completedRate.toFixed(1)+'%', s.ngRate.toFixed(1)+'%', s.avgPerDay.toFixed(1)
+      it.key, s.demandQty, s.shortageQty, s.incomingQty, s.pendingQty, s.completedQty, s.ngQty,
+      s.erpStock, s.ngRate.toFixed(1)+'%', s.avgPerDay.toFixed(1)
     ]);
   });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sumData), "總結表");
@@ -1078,6 +1252,7 @@ document.getElementById('restoreInput').addEventListener('change', e=>{
       const parsed = JSON.parse(ev.target.result);
       if(parsed.demand && parsed.incoming && parsed.completed && parsed.ng){
         DATA = parsed;
+        ensureDataShape();
         await saveData();
         renderAll();
         showToast('備份已還原並同步至伺服器');
@@ -1094,7 +1269,7 @@ document.getElementById('restoreInput').addEventListener('change', e=>{
 
 document.getElementById('clearAllBtn').addEventListener('click', async ()=>{
   if(prompt('確定要清除所有資料嗎？此動作無法復原！若要繼續請輸入大寫 "YES"') === 'YES'){
-    DATA = {demand:[], incoming:[], completed:[], ng:[]};
+    DATA = {demand:[], incoming:[], completed:[], ng:[], erp:[]};
     await saveData();
     renderAll();
     showToast('資料已全數清除');
