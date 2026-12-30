@@ -297,6 +297,19 @@
 </style>
 </head>
 <body>
+<!-- 進入密碼畫面 -->
+<div id="gateOverlay" style="display:none;position:fixed;inset:0;z-index:1000;background:var(--bg);align-items:center;justify-content:center;padding:20px;">
+  <div class="card" style="max-width:380px;width:100%;margin:0;">
+    <div class="card-title">進貨作業管理系統</div>
+    <div class="field">
+      <label>請輸入進入密碼</label>
+      <input type="password" id="gatePwInput" autocomplete="current-password">
+    </div>
+    <div id="gateError" class="hint-text" style="color:var(--danger);min-height:18px;"></div>
+    <div class="form-actions"><button type="button" class="btn btn-primary" id="gateSubmitBtn">進入</button></div>
+  </div>
+</div>
+
 <div class="app">
 
   <header>
@@ -554,8 +567,9 @@
 <script>
 /* ---------- 後端設定參數 ---------- */
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzH3fMYa2Aya3BPyyx6bbsedRHEwYRJMNRq-YAxBDrwaUYudW72rztDAAfT-AgIEQuqOA/exec";
-const FRONTEND_PASSWORD = ""; // 請在此填寫後端設定的密碼 (若無則留空)
 const STORE_KEY = 'incoming_goods_system_v1';
+const GATE_LONG_KEY = 'incomingGateLong_v1';   // 記住的進入憑證(長期,存在這台電腦的瀏覽器)
+const DEVICE_KEY = 'incomingDeviceId';
 
 /* ---------- 資料模型 ---------- */
 const ITEMS = [
@@ -599,6 +613,106 @@ function ensureDataShape(){
   if(!DATA.erp) DATA.erp=[]; // 舊資料/舊後端沒有 erp 欄位時的相容處理
 }
 
+/* ---------- 進入憑證 / 後端連線 ---------- */
+let dataLoaded = false;        // 已成功從雲端讀到資料(沒讀到之前不允許儲存，避免用空畫面覆蓋雲端資料)
+let lastRenewedTok = '';       // 這個分頁最近一次寫入的續期憑證
+let lsBroken = false, memTok = '', memDev = '';
+function getDeviceId(){
+  if(!lsBroken){
+    try{
+      let d = localStorage.getItem(DEVICE_KEY);
+      if(d && /^[A-Za-z0-9-]{8,64}$/.test(d)) return d;
+      d = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2));
+      localStorage.setItem(DEVICE_KEY, d);
+      return d;
+    }catch(e){ lsBroken = true; }
+  }
+  if(!memDev) memDev = (Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2));
+  return memDev;
+}
+function getToken(){
+  if(!lsBroken){ try{ return localStorage.getItem(GATE_LONG_KEY) || ''; }catch(e){ lsBroken = true; } }
+  return memTok;
+}
+function setToken(t){
+  if(!lsBroken){
+    try{ if(t) localStorage.setItem(GATE_LONG_KEY, t); else localStorage.removeItem(GATE_LONG_KEY); return; }catch(e){ lsBroken = true; }
+  }
+  memTok = t || '';
+}
+async function callApiOnce(action, payload, useToken){
+  const usedTok = useToken ? getToken() : '';
+  const body = Object.assign({}, payload, { action: action, deviceId: getDeviceId() });
+  if(useToken && usedTok) body.token = usedTok;
+  const res = await fetch(GAS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(body)
+  });
+  const json = await res.json();
+  // 長期憑證續期:只有儲存的還是這次送出的那一把(或這個分頁上次續期寫入的)才寫入;已被別的分頁登出或換掉就不寫回
+  if(useToken && json && json.success === true && json.token){
+    const cur = getToken();
+    if(cur === usedTok || (lastRenewedTok && cur === lastRenewedTok)){ setToken(json.token); lastRenewedTok = json.token; }
+  }
+  return { json: json, usedTok: usedTok };
+}
+async function callApi(action, payload, useToken){
+  if(useToken === undefined) useToken = true;
+  let r = await callApiOnce(action, payload, useToken);
+  // 登入失效時,若別的分頁已經換了新憑證,用新的再送一次
+  if(useToken && r.json && r.json.code === 'AUTH'){
+    const cur = getToken();
+    if(cur && cur !== r.usedTok) r = await callApiOnce(action, payload, useToken);
+  }
+  return r.json;
+}
+function showGate(msg){
+  const ov = document.getElementById('gateOverlay');
+  if(ov) ov.style.display = 'flex';
+  const errEl = document.getElementById('gateError');
+  if(errEl) errEl.textContent = msg || '';
+  const input = document.getElementById('gatePwInput');
+  if(input){ input.value = ''; input.focus(); }
+}
+// 回應是「登入失效」:清掉憑證、回到密碼畫面;回傳 true 代表已處理
+function handleAuthFail(json){
+  if(json && json.code === 'AUTH'){
+    setToken(''); lastRenewedTok = ''; dataLoaded = false;
+    showGate(json.error || '登入已失效，請重新輸入密碼。');
+    return true;
+  }
+  return false;
+}
+async function submitGatePassword(){
+  const input = document.getElementById('gatePwInput');
+  const errEl = document.getElementById('gateError');
+  const btn = document.getElementById('gateSubmitBtn');
+  const pw = input ? input.value : '';
+  if(!pw){ if(errEl) errEl.textContent = '請輸入密碼。'; return; }
+  if(btn) btn.disabled = true;
+  if(errEl) errEl.textContent = '驗證中…';
+  try{
+    const json = await callApi('login', { password: pw }, false);
+    if(json && json.success === true && json.token){
+      setToken(json.token); lastRenewedTok = '';
+      if(input) input.value = '';
+      if(errEl) errEl.textContent = '';
+      document.getElementById('gateOverlay').style.display = 'none';
+      loadData();
+    } else {
+      if(errEl) errEl.textContent = (json && json.error) ? json.error : '密碼錯誤。';
+      if(input){ input.value = ''; input.focus(); }
+    }
+  }catch(e){
+    if(errEl) errEl.textContent = '連線失敗，請稍後再試：' + e.message;
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+document.getElementById('gateSubmitBtn').addEventListener('click', submitGatePassword);
+document.getElementById('gatePwInput').addEventListener('keydown', ev=>{ if(ev.key === 'Enter') submitGatePassword(); });
+
 async function loadData() {
   if (!GAS_URL) {
     try{
@@ -609,13 +723,15 @@ async function loadData() {
     renderAll();
     return;
   }
+  if(!getToken()){ renderAll(); showGate(''); return; }   // 還沒輸入過密碼
   showToast('正在與伺服器同步資料...');
   try {
-    const res = await fetch(GAS_URL + '?password=' + encodeURIComponent(FRONTEND_PASSWORD));
-    const json = await res.json();
+    const json = await callApi('load', {});
+    if(handleAuthFail(json)) { renderAll(); return; }
     if(json.success && json.data) {
       DATA = json.data;
       ensureDataShape();
+      dataLoaded = true;
       renderAll();
       showToast('資料同步完成');
     } else {
@@ -633,13 +749,13 @@ async function saveData() {
     localStorage.setItem(STORE_KEY, JSON.stringify(DATA));
     return;
   }
+  if(!dataLoaded){
+    alert('尚未成功載入雲端資料，為避免覆蓋雲端資料，這次修改沒有儲存。請重新整理頁面後再操作。');
+    return;
+  }
   try {
-    const res = await fetch(GAS_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'sync', data: DATA, password: FRONTEND_PASSWORD })
-    });
-    const json = await res.json();
+    const json = await callApi('sync', { data: DATA });
+    if(handleAuthFail(json)){ alert('登入已失效，這次修改沒有儲存。請重新輸入密碼後再操作。'); return; }
     if(!json.success) {
       alert('儲存至伺服器失敗: ' + json.error);
     }
